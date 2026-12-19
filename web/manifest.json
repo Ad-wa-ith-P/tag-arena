@@ -1,0 +1,25 @@
+{
+  "name": "Tag Arena — 2D Multiplayer Tag",
+  "short_name": "Tag Arena",
+  "description": "Fast-paced 2D top-down multiplayer tag with AI bots, rooms, and power-ups.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#0c101a",
+  "theme_color": "#0c101a",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

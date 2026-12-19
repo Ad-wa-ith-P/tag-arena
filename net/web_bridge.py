@@ -188,8 +188,25 @@ class WebBridge:
                 ]
                 body = json.dumps(maps_data, separators=(",", ":")).encode("utf-8")
                 self._send_http_response(conn, "200 OK", "application/json", body)
+            elif path in ("/manifest.json", "/sw.js", "/icon-192.png", "/icon-512.png"):
+                static_map = {
+                    "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
+                    "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
+                    "/icon-192.png": ("icon-192.png", "image/png"),
+                    "/icon-512.png": ("icon-512.png", "image/png"),
+                }
+                fname, ctype = static_map[path]
+                fpath = self._html_path.parent / fname
+                if fpath.exists():
+                    self._send_http_response(conn, "200 OK", ctype, fpath.read_bytes())
+                else:
+                    self._send_http_response(conn, "404 Not Found", "text/plain", b"Not Found")
             elif path == "/favicon.ico":
-                self._send_http_response(conn, "204 No Content", "image/x-icon", b"")
+                icon_path = self._html_path.parent / "icon-192.png"
+                if icon_path.exists():
+                    self._send_http_response(conn, "200 OK", "image/png", icon_path.read_bytes())
+                else:
+                    self._send_http_response(conn, "204 No Content", "image/x-icon", b"")
             else:
                 self._send_http_response(conn, "404 Not Found", "text/plain", b"Not Found")
         except (OSError, ValueError):
