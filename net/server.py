@@ -1,0 +1,291 @@
+"""Authoritative multi-client TCP game server for Tag Arena."""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+import uuid
+from typing import Any, Callable, Optional
+
+from game.constants import DEFAULT_DURATION, DEFAULT_HOST, DEFAULT_PORT, SNAPSHOT_RATE, TICK_RATE
+from game.protocol import RecvBuffer, send_msg
+from game.simulation import GameSimulation
+from net.web_bridge import WebBridge
+
+SendFn = Callable[[dict[str, Any]], None]
+CloseFn = Callable[[], None]
+
+
+def get_local_ip() -> str:
+    """Best-effort detection of the machine's LAN IPv4 address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return str(s.getsockname()[0])
+    except OSError:
+        return "127.0.0.1"
+
+
+class GameServer:
+    """Threaded TCP + WebSocket game server wrapping the headless GameSimulation."""
+
+    def __init__(
+        self,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        map_id: int = 0,
+        duration: int = DEFAULT_DURATION,
+        initial_bots: int = 0,
+        web_port: Optional[int] = None,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.web_port = web_port
+        self.sim = GameSimulation(map_id=map_id, duration=duration)
+        for _ in range(initial_bots):
+            self.sim.add_bot()
+
+        self._lock = threading.Lock()
+        self._clients: dict[str, tuple[SendFn, CloseFn]] = {}
+        self._listen_sock: Optional[socket.socket] = None
+        self._web_bridge: Optional[WebBridge] = None
+        self._running = False
+        self._accept_thread: Optional[threading.Thread] = None
+        self._tick_thread: Optional[threading.Thread] = None
+        self.actual_port: int = port
+        self.actual_web_port: Optional[int] = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        """Bind socket(s) and start accept, web bridge, and 60 Hz simulation threads."""
+        if self._running:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((self.host, self.port))
+        sock.listen(16)
+        sock.settimeout(0.25)
+        self._listen_sock = sock
+        self.actual_port = int(sock.getsockname()[1])
+        self._running = True
+
+        if self.web_port is not None:
+            bridge = WebBridge(self, host=self.host, port=self.web_port)
+            bridge.start()
+            self._web_bridge = bridge
+            self.actual_web_port = bridge.actual_port
+
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True, name="TagServerAccept")
+        self._tick_thread = threading.Thread(target=self._tick_loop, daemon=True, name="TagServerTick")
+        self._accept_thread.start()
+        self._tick_thread.start()
+
+    def stop(self) -> None:
+        """Shut down the server, web bridge, and all client connections cleanly."""
+        self._running = False
+        if self._web_bridge is not None:
+            self._web_bridge.stop()
+            self._web_bridge = None
+        if self._listen_sock is not None:
+            try:
+                self._listen_sock.close()
+            except OSError:
+                pass
+            self._listen_sock = None
+        with self._lock:
+            closers = [close_fn for _send, close_fn in self._clients.values()]
+            self._clients.clear()
+        for close_fn in closers:
+            try:
+                close_fn()
+            except OSError:
+                pass
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=1.0)
+        if self._tick_thread is not None:
+            self._tick_thread.join(timeout=1.0)
+
+    def _accept_loop(self) -> None:
+        assert self._listen_sock is not None
+        while self._running:
+            try:
+                conn, _addr = self._listen_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(0.5)
+            t = threading.Thread(target=self._handle_client, args=(conn,), daemon=True)
+            t.start()
+
+    def _broadcast_unlocked(self, payload: dict[str, Any]) -> None:
+        dead: list[str] = []
+        for pid, (send_fn, _close_fn) in self._clients.items():
+            try:
+                send_fn(payload)
+            except OSError:
+                dead.append(pid)
+        for pid in dead:
+            entry = self._clients.pop(pid, None)
+            if entry is not None:
+                try:
+                    entry[1]()
+                except OSError:
+                    pass
+            self.sim.remove_player(pid)
+
+    def handle_message(
+        self,
+        player_id: Optional[str],
+        msg: dict[str, Any],
+        send_fn: SendFn,
+        close_fn: CloseFn,
+    ) -> Optional[str]:
+        """Process one decoded message from either a TCP or WebSocket client."""
+        msg_type = msg.get("type")
+        if msg_type == "ping":
+            send_fn({"type": "pong", "ts": msg.get("ts", 0.0)})
+            return player_id
+
+        if player_id is None:
+            if msg_type == "join":
+                name = str(msg.get("name", "Player"))
+                pid = uuid.uuid4().hex[:8]
+                with self._lock:
+                    player = self.sim.add_player(pid, name)
+                    if player is None:
+                        send_fn({"type": "error", "message": "Server is full (max 8 players)."})
+                        return "__REJECTED__"
+                    self._clients[pid] = (send_fn, close_fn)
+                    send_fn(
+                        {
+                            "type": "welcome",
+                            "player_id": pid,
+                            "is_host": player.is_host,
+                            "port": self.actual_port,
+                        }
+                    )
+                    self._broadcast_unlocked(self.sim.lobby_state())
+                    if self.sim.phase != "lobby":
+                        send_fn(self.sim.snapshot_state(time.monotonic()))
+                return pid
+            return None
+
+        with self._lock:
+            if msg_type == "input":
+                dx = float(msg.get("dx", 0.0))
+                dy = float(msg.get("dy", 0.0))
+                dash = bool(msg.get("dash", False))
+                seq = int(msg.get("seq", 0))
+                self.sim.set_input(player_id, dx, dy, dash, seq)
+            elif msg_type == "lobby_action":
+                self._handle_lobby_action_unlocked(player_id, msg)
+        return player_id
+
+    def disconnect_client(self, player_id: str) -> None:
+        """Remove a disconnected client and notify remaining players."""
+        with self._lock:
+            self._clients.pop(player_id, None)
+            self.sim.remove_player(player_id)
+            events = self.sim.drain_events()
+            for ev in events:
+                self._broadcast_unlocked({"type": "event", **ev})
+            self._broadcast_unlocked(self.sim.lobby_state())
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        player_id: Optional[str] = None
+        recv_buf = RecvBuffer()
+        send_lock = threading.Lock()
+
+        def send_fn(payload: dict[str, Any]) -> None:
+            with send_lock:
+                send_msg(conn, payload)
+
+        def close_fn() -> None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+        try:
+            while self._running:
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                for msg in recv_buf.feed(chunk):
+                    player_id = self.handle_message(player_id, msg, send_fn, close_fn)
+                    if player_id == "__REJECTED__":
+                        player_id = None
+                        return
+        except (OSError, ValueError):
+            pass
+        finally:
+            close_fn()
+            if player_id is not None:
+                self.disconnect_client(player_id)
+
+    def _handle_lobby_action_unlocked(self, player_id: str, msg: dict[str, Any]) -> None:
+        player = self.sim.players.get(player_id)
+        if player is None or not player.is_host:
+            return
+        action = msg.get("action")
+        if action == "add_bot":
+            self.sim.add_bot()
+            self._broadcast_unlocked(self.sim.lobby_state())
+        elif action == "remove_bot":
+            self.sim.remove_bot()
+            self._broadcast_unlocked(self.sim.lobby_state())
+        elif action == "select_map":
+            self.sim.select_map(int(msg.get("map_id", 0)))
+            self._broadcast_unlocked(self.sim.lobby_state())
+        elif action == "set_duration":
+            self.sim.set_duration(int(msg.get("duration", DEFAULT_DURATION)))
+            self._broadcast_unlocked(self.sim.lobby_state())
+        elif action == "start_match":
+            if self.sim.start_match():
+                events = self.sim.drain_events()
+                for ev in events:
+                    self._broadcast_unlocked({"type": "event", **ev})
+                self._broadcast_unlocked(self.sim.lobby_state())
+                self._broadcast_unlocked(self.sim.snapshot_state(time.monotonic()))
+        elif action == "return_lobby":
+            self.sim.return_to_lobby()
+            self._broadcast_unlocked(self.sim.lobby_state())
+
+    def _tick_loop(self) -> None:
+        tick_dt = 1.0 / TICK_RATE
+        snap_interval = 1.0 / SNAPSHOT_RATE
+        last_time = time.monotonic()
+        next_snap = last_time
+
+        while self._running:
+            now = time.monotonic()
+            dt = now - last_time
+            last_time = now
+
+            with self._lock:
+                prev_phase = self.sim.phase
+                self.sim.step(dt)
+                events = self.sim.drain_events()
+                for ev in events:
+                    self._broadcast_unlocked({"type": "event", **ev})
+                if self.sim.phase != prev_phase:
+                    self._broadcast_unlocked(self.sim.lobby_state())
+                    self._broadcast_unlocked(self.sim.snapshot_state(now))
+                    next_snap = now + snap_interval
+                elif self.sim.phase == "playing" and now >= next_snap:
+                    self._broadcast_unlocked(self.sim.snapshot_state(now))
+                    next_snap = now + snap_interval
+
+            elapsed = time.monotonic() - now
+            sleep_time = tick_dt - elapsed
+            if sleep_time > 0.0:
+                time.sleep(sleep_time)
