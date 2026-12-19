@@ -126,6 +126,60 @@ class TestWebBridge(unittest.TestCase):
         finally:
             ws.close()
 
+    def test_host_room_join_by_code_and_solo_mode(self) -> None:
+        web_port = self.server.actual_web_port
+        assert web_port is not None
+
+        def open_ws() -> socket.socket:
+            s = socket.create_connection(("127.0.0.1", web_port), timeout=3.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            s.sendall(
+                (
+                    "GET /ws HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{web_port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                buf.extend(s.recv(4096))
+            return s
+
+        ws_host = open_ws()
+        ws_guest = open_ws()
+        ws_solo = open_ws()
+        try:
+            # 1. Host creates a private room
+            _send_masked_ws_text(ws_host, {"type": "join", "name": "Host", "mode": "host"})
+            welcome_h = _recv_ws_json(ws_host)
+            self.assertTrue(welcome_h["is_host"])
+            room_code = welcome_h["room"]
+            self.assertNotEqual(room_code, "MAIN")
+            _recv_ws_json(ws_host)  # lobby
+
+            # 2. Guest joins that exact room code
+            _send_masked_ws_text(ws_guest, {"type": "join", "name": "Guest", "mode": "join", "room": room_code})
+            welcome_g = _recv_ws_json(ws_guest)
+            self.assertFalse(welcome_g["is_host"])
+            self.assertEqual(welcome_g["room"], room_code)
+            lobby_g = _recv_ws_json(ws_guest)
+            self.assertEqual({p["name"] for p in lobby_g["players"]}, {"Host", "Guest"})
+
+            # 3. Solo creates an isolated room with 3 bots and host privileges
+            _send_masked_ws_text(ws_solo, {"type": "join", "name": "Solo", "mode": "solo"})
+            welcome_s = _recv_ws_json(ws_solo)
+            self.assertTrue(welcome_s["is_host"])
+            self.assertNotEqual(welcome_s["room"], room_code)
+            lobby_s = _recv_ws_json(ws_solo)
+            self.assertEqual(len(lobby_s["players"]), 4)
+        finally:
+            ws_host.close()
+            ws_guest.close()
+            ws_solo.close()
+
 
 if __name__ == "__main__":
     unittest.main()

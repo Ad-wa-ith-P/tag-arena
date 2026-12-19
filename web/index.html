@@ -242,16 +242,26 @@
 </head>
 <body>
 
-<!-- JOIN SCREEN -->
+<!-- MAIN MENU SCREEN -->
 <div id="join-screen" class="screen active">
   <div class="card">
     <h1>TAG ARENA</h1>
-    <div class="sub">Mobile &amp; Browser Client • LAN / Online</div>
-    <label for="player-name">YOUR NAME</label>
-    <input id="player-name" type="text" maxlength="14" value="Mobile" placeholder="Enter your name" />
-    <button id="join-btn" class="btn primary">Join Match</button>
+    <div class="sub">2D Top-Down Multiplayer Tag • Solo, Host &amp; Join</div>
+    <label for="player-name">PLAYER NAME</label>
+    <input id="player-name" type="text" maxlength="14" value="Player" placeholder="Enter your name" />
+
+    <button id="solo-btn" class="btn primary">Play Solo (vs Bots)</button>
+    <button id="host-btn" class="btn success">Host Game (Create Room)</button>
+
+    <hr style="border:none;border-top:2px solid #303c58;margin:18px 0 14px;" />
+    <label for="room-code">JOIN A HOST (ROOM CODE — leave blank for public lobby)</label>
+    <div class="row" style="margin-top:0;">
+      <input id="room-code" type="text" maxlength="8" placeholder="e.g. 4821" style="flex:1;text-transform:uppercase;" />
+      <button id="join-btn" class="btn" style="width:auto;padding:12px 20px;margin-top:0;background:#384476;border-color:#7c8cf8;">Join Game</button>
+    </div>
+
     <div id="join-error" class="error"></div>
-    <div class="sub" style="margin:14px 0 0;font-size:0.76rem;">
+    <div class="sub" style="margin:12px 0 0;font-size:0.75rem;">
       Mobile: Touch left side to move • Tap DASH<br/>
       Desktop browser: WASD / Arrows • SPACE to dash
     </div>
@@ -260,9 +270,16 @@
 
 <!-- LOBBY SCREEN -->
 <div id="lobby-screen" class="screen">
-  <div class="card">
-    <h2>Match Lobby</h2>
-    <div id="lobby-info" class="sub" style="text-align:left;margin-bottom:8px;">Connecting...</div>
+  <div class="card" style="width:min(520px,100%);">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <h2 style="margin:0;">Match Lobby</h2>
+      <div id="lobby-room-badge" style="font-size:0.85rem;font-weight:800;color:var(--accent);background:#0e131e;border:1.5px solid var(--accent);border-radius:8px;padding:4px 10px;">ROOM: ----</div>
+    </div>
+    <div class="row" style="margin-top:10px;align-items:center;">
+      <div id="lobby-info" class="sub" style="text-align:left;margin:0;flex:1;">Connecting...</div>
+      <button id="copy-link-btn" class="btn" style="width:auto;padding:7px 12px;margin:0;font-size:0.78rem;">Copy Invite Link</button>
+    </div>
+    <canvas id="lobby-map-preview" width="460" height="190" style="width:100%;height:auto;border-radius:10px;border:2px solid #3e4e70;margin:10px 0 6px;display:block;background:#121622;"></canvas>
     <div id="lobby-players" class="player-list"></div>
     <div id="host-controls" style="display:none;">
       <div class="row">
@@ -375,10 +392,18 @@
     return !!(me && me.is_host);
   }
 
-  function connect() {
+  let currentRoom = "";
+  const urlRoom = new URLSearchParams(location.search).get("room");
+  if (urlRoom) {
+    const rc = document.getElementById("room-code");
+    if (rc) rc.value = urlRoom.toUpperCase().slice(0, 8);
+  }
+
+  function connect(mode = "join") {
     const errEl = document.getElementById("join-error");
     errEl.textContent = "Connecting...";
-    const name = (document.getElementById("player-name").value || "Mobile").trim().slice(0, 14);
+    const name = (document.getElementById("player-name").value || "Player").trim().slice(0, 14);
+    const room = (document.getElementById("room-code").value || "").trim().toUpperCase();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${location.host}/ws`;
     if (ws) { try { ws.close(); } catch {} }
@@ -386,7 +411,9 @@
 
     ws.onopen = () => {
       errEl.textContent = "";
-      send({ type: "join", name });
+      const payload = { type: "join", name, mode };
+      if (mode === "join" && room) payload.room = room;
+      send(payload);
     };
     ws.onerror = () => {
       errEl.textContent = "Could not connect to game server.";
@@ -394,15 +421,16 @@
     ws.onclose = () => {
       if (!screens.join.classList.contains("active")) {
         showScreen("join");
-        errEl.textContent = "Disconnected from server.";
+        if (!errEl.textContent) errEl.textContent = "Disconnected from server.";
       }
-      myId = null; lobby = null; snapshot = null;
+      myId = null; lobby = null; snapshot = null; currentRoom = "";
     };
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === "welcome") {
         myId = msg.player_id;
+        currentRoom = msg.room || "MAIN";
         showScreen("lobby");
       } else if (msg.type === "error") {
         errEl.textContent = msg.message || "Server error";
@@ -411,6 +439,7 @@
         document.getElementById("hud-ping").textContent = `${pingMs} ms`;
       } else if (msg.type === "lobby") {
         lobby = msg;
+        if (msg.room) currentRoom = msg.room;
         renderLobby();
         if (msg.phase === "lobby") showScreen("lobby");
         else if (msg.phase === "playing") showScreen("game");
@@ -438,10 +467,31 @@
     showScreen("join");
   }
 
+  function drawLobbyMapPreview(mapId) {
+    const pv = document.getElementById("lobby-map-preview");
+    if (!pv) return;
+    const m = maps[mapId] || maps[0];
+    if (!m) return;
+    const pctx = pv.getContext("2d");
+    const sx = pv.width / m.width, sy = pv.height / m.height;
+    pctx.fillStyle = `rgb(${m.floor_color.join(",")})`;
+    pctx.fillRect(0, 0, pv.width, pv.height);
+    pctx.fillStyle = `rgb(${m.wall_color.join(",")})`;
+    for (const [wx, wy, ww, wh] of m.walls) {
+      pctx.fillRect(wx * sx, wy * sy, Math.max(2, ww * sx), Math.max(2, wh * sy));
+    }
+    pctx.strokeStyle = `rgb(${m.wall_highlight.join(",")})`;
+    pctx.lineWidth = 2;
+    pctx.strokeRect(1, 1, pv.width - 2, pv.height - 2);
+  }
+
   function renderLobby() {
     if (!lobby) return;
+    const badge = document.getElementById("lobby-room-badge");
+    if (badge) badge.textContent = `ROOM: ${currentRoom || lobby.room || "MAIN"}`;
     document.getElementById("lobby-info").textContent =
       `Map: ${lobby.map_name} • ${lobby.duration}s • ${lobby.players.length}/${lobby.max_players} players`;
+    drawLobbyMapPreview(lobby.map_id || 0);
     const list = document.getElementById("lobby-players");
     list.innerHTML = "";
     for (const p of lobby.players) {
@@ -573,8 +623,22 @@
   }
 
   // UI buttons
-  document.getElementById("join-btn").onclick = connect;
-  document.getElementById("player-name").addEventListener("keydown", e => { if (e.key === "Enter") connect(); });
+  document.getElementById("solo-btn").onclick = () => connect("solo");
+  document.getElementById("host-btn").onclick = () => connect("host");
+  document.getElementById("join-btn").onclick = () => connect("join");
+  document.getElementById("player-name").addEventListener("keydown", e => { if (e.key === "Enter") connect("join"); });
+  document.getElementById("room-code").addEventListener("keydown", e => { if (e.key === "Enter") connect("join"); });
+  document.getElementById("copy-link-btn").onclick = () => {
+    const code = currentRoom || (lobby && lobby.room) || "MAIN";
+    const link = `${location.origin}/?room=${encodeURIComponent(code)}`;
+    const btn = document.getElementById("copy-link-btn");
+    const done = () => { btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = "Copy Invite Link"; }, 1600); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(link).then(done).catch(() => { prompt("Copy invite link:", link); });
+    } else {
+      prompt("Copy invite link:", link);
+    }
+  };
   document.getElementById("add-bot-btn").onclick = () => send({ type: "lobby_action", action: "add_bot" });
   document.getElementById("rem-bot-btn").onclick = () => send({ type: "lobby_action", action: "remove_bot" });
   document.getElementById("prev-map-btn").onclick = () => {
